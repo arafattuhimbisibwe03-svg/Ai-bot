@@ -1,0 +1,433 @@
+"""
+MT5 / Exness trading bot.
+
+Strategy (evaluated only on CLOSED candles):
+  BUY  : fast EMA crosses above slow EMA, price above trend EMA, RSI in buy zone
+  SELL : fast EMA crosses below slow EMA, price below trend EMA, RSI in sell zone
+  Stop loss = ATR x SL_ATR, take profit = stop distance x REWARD_RISK
+
+Usage:
+  python mt5_bot.py check       test the connection and show settings
+  python mt5_bot.py signal      analyse the market once, no trading
+  python mt5_bot.py backtest    test the strategy on past candles
+  python mt5_bot.py run         run the bot (dry run unless DRY_RUN = False)
+"""
+import json
+import logging
+import math
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from getpass import getpass
+
+try:
+    import MetaTrader5 as mt5
+except ImportError:  # the package exists only for Windows
+    mt5 = None
+
+import config as cfg
+
+log = logging.getLogger("bot")
+STATE_FILE = "bot_state.json"
+
+
+# ---------------------------------------------------------------- indicators
+def ema(values, period):
+    out = [None] * len(values)
+    if len(values) < period:
+        return out
+    prev = sum(values[:period]) / period
+    out[period - 1] = prev
+    k = 2 / (period + 1)
+    for i in range(period, len(values)):
+        prev = values[i] * k + prev * (1 - k)
+        out[i] = prev
+    return out
+
+
+def _wilder(values, period, start):
+    """Wilder smoothing of values[start:]."""
+    out = [None] * len(values)
+    if len(values) < start + period:
+        return out
+    prev = sum(values[start:start + period]) / period
+    out[start + period - 1] = prev
+    for i in range(start + period, len(values)):
+        prev = (prev * (period - 1) + values[i]) / period
+        out[i] = prev
+    return out
+
+
+def rsi(closes, period):
+    gains, losses = [0.0], [0.0]
+    for a, b in zip(closes, closes[1:]):
+        gains.append(max(b - a, 0.0))
+        losses.append(max(a - b, 0.0))
+    g, l = _wilder(gains, period, 1), _wilder(losses, period, 1)
+    out = []
+    for x, y in zip(g, l):
+        if x is None:
+            out.append(None)
+        elif y == 0:
+            out.append(100.0 if x > 0 else 50.0)
+        else:
+            out.append(100 - 100 / (1 + x / y))
+    return out
+
+
+def atr(highs, lows, closes, period):
+    tr = [0.0]
+    for i in range(1, len(closes)):
+        tr.append(max(highs[i] - lows[i],
+                      abs(highs[i] - closes[i - 1]),
+                      abs(lows[i] - closes[i - 1])))
+    return _wilder(tr, period, 1)
+
+
+# ------------------------------------------------------------------ analysis
+def analyse(bars):
+    """Return a list with one (signal, atr, info) tuple per bar."""
+    h = [float(b["high"]) for b in bars]
+    l = [float(b["low"]) for b in bars]
+    c = [float(b["close"]) for b in bars]
+    fast, slow = ema(c, cfg.EMA_FAST), ema(c, cfg.EMA_SLOW)
+    trend = ema(c, cfg.EMA_TREND)
+    r, a = rsi(c, cfg.RSI_PERIOD), atr(h, l, c, cfg.ATR_PERIOD)
+    result = [(None, None, {})]
+    for i in range(1, len(c)):
+        needed = (fast[i - 1], slow[i - 1], fast[i], slow[i], trend[i], r[i], a[i])
+        if any(v is None for v in needed):
+            result.append((None, None, {}))
+            continue
+        signal = None
+        crossed_up = fast[i - 1] <= slow[i - 1] and fast[i] > slow[i]
+        crossed_down = fast[i - 1] >= slow[i - 1] and fast[i] < slow[i]
+        if crossed_up and c[i] > trend[i] and cfg.RSI_BUY[0] <= r[i] <= cfg.RSI_BUY[1]:
+            signal = "BUY"
+        elif crossed_down and c[i] < trend[i] and cfg.RSI_SELL[0] <= r[i] <= cfg.RSI_SELL[1]:
+            signal = "SELL"
+        info = {"close": c[i], "ema_fast": fast[i], "ema_slow": slow[i],
+                "ema_trend": trend[i], "rsi": r[i], "atr": a[i]}
+        result.append((signal, a[i], info))
+    return result
+
+
+# ---------------------------------------------------------------- connection
+def connect():
+    if mt5 is None:
+        sys.exit("MetaTrader5 package not found. Use Windows and run: pip install MetaTrader5")
+    login = os.getenv("MT5_LOGIN") or input("Exness MT5 login number: ")
+    password = os.getenv("MT5_PASSWORD") or getpass("MT5 trading password: ")
+    server = os.getenv("MT5_SERVER") or input("Server (e.g. Exness-MT5Trial9): ")
+    kwargs = {"login": int(login), "password": password, "server": server.strip()}
+    ok = mt5.initialize(cfg.TERMINAL_PATH, **kwargs) if cfg.TERMINAL_PATH else mt5.initialize(**kwargs)
+    if not ok:
+        sys.exit(f"Could not connect to MT5: {mt5.last_error()}")
+    acc = mt5.account_info()
+    if acc is None:
+        sys.exit(f"Could not read account: {mt5.last_error()}")
+    check_account(acc)
+    log.info("Connected: %s on %s | balance %.2f %s", acc.login, acc.server,
+             acc.balance, acc.currency)
+    return acc
+
+
+def check_account(acc):
+    if acc.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO and not cfg.ALLOW_REAL_ACCOUNT:
+        mt5.shutdown()
+        sys.exit("This is not a demo account. Set ALLOW_REAL_ACCOUNT = True only "
+                 "after thorough demo testing.")
+
+
+def resolve_symbol(name):
+    """Exness adds suffixes on some account types, e.g. EURUSDm."""
+    for candidate in (name, name + "m", name + "c", name + "z"):
+        if mt5.symbol_info(candidate) is not None:
+            if not mt5.symbol_select(candidate, True):
+                continue
+            return candidate
+    log.warning("Symbol %s not found at this broker", name)
+    return None
+
+
+def timeframe():
+    return getattr(mt5, "TIMEFRAME_" + cfg.TIMEFRAME)
+
+
+def get_bars(symbol, count):
+    # start position 1 skips the candle that is still forming
+    rates = mt5.copy_rates_from_pos(symbol, timeframe(), 1, count)
+    if rates is None or len(rates) == 0:
+        log.warning("No candles for %s: %s", symbol, mt5.last_error())
+        return []
+    return rates
+
+
+# ---------------------------------------------------------------------- risk
+def lot_size(symbol, side, entry, sl, equity):
+    """Volume so that hitting the stop loses about RISK_PERCENT of equity."""
+    info = mt5.symbol_info(symbol)
+    order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
+    loss_one_lot = mt5.order_calc_profit(order_type, symbol, 1.0, entry, sl)
+    if loss_one_lot is None or loss_one_lot >= 0:
+        return 0.0
+    raw = equity * cfg.RISK_PERCENT / 100 / abs(loss_one_lot)
+    steps = math.floor(raw / info.volume_step + 1e-9)
+    volume = round(steps * info.volume_step, 8)
+    if volume < info.volume_min:
+        return 0.0  # never round UP, that would exceed the chosen risk
+    return min(volume, info.volume_max, cfg.MAX_LOT)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def daily_loss_hit(state, acc):
+    key = f"{acc.login}:{datetime.now(timezone.utc).date()}"
+    if state.get("day") != key:
+        state.update(day=key, start_equity=acc.equity, halted=False)
+        save_state(state)
+    loss = (state["start_equity"] - acc.equity) / state["start_equity"] * 100
+    if loss >= cfg.MAX_DAILY_LOSS_PERCENT and not state["halted"]:
+        state["halted"] = True
+        save_state(state)
+        log.warning("Daily loss limit hit (%.2f%%). No new trades until tomorrow (UTC).", loss)
+    return state["halted"]
+
+
+# ------------------------------------------------------------------- trading
+def build_order(symbol, side, atr_value, equity):
+    info, tick = mt5.symbol_info(symbol), mt5.symbol_info_tick(symbol)
+    if info is None or tick is None or tick.bid <= 0:
+        return None, "no price"
+    if time.time() - tick.time > cfg.MAX_TICK_AGE_SECONDS:
+        return None, "price is old (market closed?)"
+    spread = tick.ask - tick.bid
+    stop = atr_value * cfg.SL_ATR
+    if spread > stop * cfg.MAX_SPREAD_FRACTION:
+        return None, "spread too wide"
+    if stop <= info.trade_stops_level * info.point + spread:
+        return None, "stop too close for this broker"
+    direction = 1 if side == "BUY" else -1
+    price = tick.ask if side == "BUY" else tick.bid
+    tick_size = info.trade_tick_size or info.point
+
+    def snap(x):
+        return round(round(x / tick_size) * tick_size, info.digits)
+
+    sl = snap(price - direction * stop)
+    tp = snap(price + direction * stop * cfg.REWARD_RISK)
+    volume = lot_size(symbol, side, price, sl, equity)
+    if volume <= 0:
+        return None, "account too small for the minimum lot at this risk"
+    if info.filling_mode & 1:
+        filling = mt5.ORDER_FILLING_FOK
+    elif info.filling_mode & 2:
+        filling = mt5.ORDER_FILLING_IOC
+    else:
+        filling = mt5.ORDER_FILLING_RETURN
+    return {
+        "action": mt5.TRADE_ACTION_DEAL,
+        "symbol": symbol,
+        "volume": volume,
+        "type": mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL,
+        "price": price,
+        "sl": sl,
+        "tp": tp,
+        "deviation": cfg.DEVIATION_POINTS,
+        "magic": cfg.MAGIC,
+        "comment": "mt5_bot",
+        "type_time": mt5.ORDER_TIME_GTC,
+        "type_filling": filling,
+    }, None
+
+
+def place_trade(symbol, side, atr_value):
+    positions = mt5.positions_get()
+    if positions is None:
+        log.warning("Cannot read positions, skipping: %s", mt5.last_error())
+        return False
+    if any(p.symbol == symbol for p in positions):
+        log.info("%s: position already open, skipping", symbol)
+        return False
+    if sum(p.magic == cfg.MAGIC for p in positions) >= cfg.MAX_OPEN_TRADES:
+        log.info("Maximum open trades reached")
+        return False
+    acc = mt5.account_info()
+    if acc is None:
+        return False
+    check_account(acc)
+    order, reason = build_order(symbol, side, atr_value, acc.equity)
+    if order is None:
+        log.info("%s: no trade, %s", symbol, reason)
+        return False
+    summary = (f"{side} {order['volume']} {symbol} @ {order['price']} "
+               f"SL {order['sl']} TP {order['tp']}")
+    if cfg.DRY_RUN:
+        log.info("[DRY RUN] would %s", summary)
+        return True
+    check = mt5.order_check(order)
+    if check is None or check.retcode != 0:
+        log.error("Order check failed: %s", check.comment if check else mt5.last_error())
+        return False
+    result = mt5.order_send(order)
+    # No automatic resend: after a timeout the first order may have gone through.
+    if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+        log.error("Order failed: %s", result if result else mt5.last_error())
+        return False
+    log.info("OPENED %s (ticket %s)", summary, result.order)
+    return True
+
+
+def run():
+    connect()
+    symbols = [s for s in (resolve_symbol(n) for n in cfg.SYMBOLS) if s]
+    if not symbols:
+        sys.exit("No valid symbols. Check SYMBOLS in config.py")
+    state = load_state()
+    state.setdefault("last_bar", {})
+    log.info("Running on %s %s | %s | Ctrl+C to stop", symbols, cfg.TIMEFRAME,
+             "DRY RUN" if cfg.DRY_RUN else "LIVE ORDERS")
+    while True:
+        acc, term = mt5.account_info(), mt5.terminal_info()
+        if acc is None or term is None or not term.connected:
+            log.warning("Connection lost, waiting...")
+        elif not cfg.DRY_RUN and not term.trade_allowed:
+            log.warning("Turn on the 'Algo Trading' button in MT5")
+        elif not daily_loss_hit(state, acc):
+            for symbol in symbols:
+                bars = get_bars(symbol, cfg.HISTORY_BARS)
+                if len(bars) <= cfg.EMA_TREND:
+                    continue
+                bar_time = int(bars[-1]["time"])
+                if state["last_bar"].get(symbol) == bar_time:
+                    continue
+                signal, atr_value, info = analyse(bars)[-1]
+                # Saved before ordering so a crash cannot cause a duplicate trade
+                state["last_bar"][symbol] = bar_time
+                save_state(state)
+                log.info("%s close %.5f RSI %.1f -> %s", symbol, info["close"],
+                         info["rsi"], signal or "wait")
+                # Ignore stale signals (weekend, or bot started late)
+                tick = mt5.symbol_info_tick(symbol)
+                period = int(bars[-1]["time"]) - int(bars[-2]["time"])
+                fresh = tick is not None and tick.time - bar_time < 2 * period
+                if signal and fresh:
+                    place_trade(symbol, signal, atr_value)
+        time.sleep(cfg.POLL_SECONDS)
+
+
+# ------------------------------------------------------------------ backtest
+def simulate(bars, spread):
+    """Candles are bid prices. Returns each trade result in R (1R = risked amount)."""
+    signals = analyse(bars)
+    trades, pos = [], None
+    for i in range(1, len(bars)):
+        b = bars[i]
+        signal, atr_value, _ = signals[i - 1]
+        if pos is None and signal:
+            d = 1 if signal == "BUY" else -1
+            entry = float(b["open"]) + (spread if d == 1 else 0)
+            stop = atr_value * cfg.SL_ATR
+            if stop > 0 and spread <= stop * cfg.MAX_SPREAD_FRACTION:
+                pos = (d, entry, entry - d * stop, entry + d * stop * cfg.REWARD_RISK, stop)
+        if pos:
+            d, entry, sl, tp, stop = pos
+            adj = 0 if d == 1 else spread  # sells close at the ask
+            o, h, l = (float(b[k]) + adj for k in ("open", "high", "low"))
+            exit_price = None
+            # If both levels fall inside one candle, assume the stop came first
+            if (d == 1 and l <= sl) or (d == -1 and h >= sl):
+                exit_price = min(o, sl) if d == 1 else max(o, sl)  # allow gaps
+            elif (d == 1 and h >= tp) or (d == -1 and l <= tp):
+                exit_price = tp
+            if exit_price is not None:
+                trades.append(d * (exit_price - entry) / stop)
+                pos = None
+    return trades
+
+
+def summarise(trades):
+    equity = peak = 1.0
+    drawdown = 0.0
+    for r in trades:
+        equity *= 1 + r * cfg.RISK_PERCENT / 100
+        peak = max(peak, equity)
+        drawdown = max(drawdown, (peak - equity) / peak)
+    wins = sum(r for r in trades if r > 0)
+    losses = -sum(r for r in trades if r < 0)
+    return {
+        "trades": len(trades),
+        "win_rate_%": round(100 * sum(r > 0 for r in trades) / len(trades), 1) if trades else 0,
+        "total_R": round(sum(trades), 2),
+        "profit_factor": round(wins / losses, 2) if losses else None,
+        "return_%": round((equity - 1) * 100, 2),
+        "max_drawdown_%": round(drawdown * 100, 2),
+    }
+
+
+def backtest():
+    connect()
+    for name in cfg.SYMBOLS:
+        symbol = resolve_symbol(name)
+        if not symbol:
+            continue
+        bars = get_bars(symbol, cfg.BACKTEST_BARS)
+        if len(bars) <= cfg.EMA_TREND:
+            continue
+        info = mt5.symbol_info(symbol)
+        # Use the larger of the current and the typical historical spread
+        points = sorted(int(b["spread"]) for b in bars)[len(bars) // 2]
+        spread = max(points, info.spread) * info.point
+        print(symbol, len(bars), "candles:", summarise(simulate(bars, spread)))
+    print("Excludes commission, swap and slippage. Past results do not predict future ones.")
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.StreamHandler(),
+                                  logging.FileHandler("bot.log", encoding="utf-8")])
+    command = sys.argv[1] if len(sys.argv) > 1 else "check"
+    if command not in ("check", "signal", "backtest", "run"):
+        sys.exit(__doc__)
+    try:
+        if command == "run":
+            run()
+        elif command == "backtest":
+            backtest()
+        else:
+            connect()
+            for name in cfg.SYMBOLS:
+                symbol = resolve_symbol(name)
+                if not symbol:
+                    continue
+                if command == "check":
+                    print(f"{name} -> {symbol} OK")
+                else:
+                    bars = get_bars(symbol, cfg.HISTORY_BARS)
+                    if len(bars) > cfg.EMA_TREND:
+                        signal, _, info = analyse(bars)[-1]
+                        print(symbol, signal or "WAIT",
+                              {k: round(v, 5) for k, v in info.items()})
+    except KeyboardInterrupt:
+        log.info("Stopped. Open trades stay open with their SL/TP.")
+    finally:
+        if mt5:
+            mt5.shutdown()
+
+
+if __name__ == "__main__":
+    main()
