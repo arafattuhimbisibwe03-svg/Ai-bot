@@ -1,0 +1,55 @@
+# MT5 + Exness trading bot
+
+## Requirements
+- Windows PC or Windows VPS (the MetaTrader5 Python package does not run on Android, iPhone, macOS or Linux natively)
+- Python (64-bit)
+- MetaTrader 5 desktop terminal
+- An Exness **demo** MT5 account
+
+## Setup
+1. Create a demo MT5 account in your Exness Personal Area. Note the login number, trading password and server name.
+2. Install MetaTrader 5, log in to that account once.
+3. Install Python from python.org (tick "Add Python to PATH").
+4. Put `mt5_bot.py` and `config.py` in one folder, open Command Prompt there and run:
+
+       pip install MetaTrader5
+
+## Use (in this order)
+    python mt5_bot.py check       # connection and symbols
+    python mt5_bot.py signal      # one-off market analysis
+    python mt5_bot.py backtest    # past performance of the strategy
+    python mt5_bot.py run         # run continuously
+
+The bot asks for login, password and server. You can instead set the environment
+variables MT5_LOGIN, MT5_PASSWORD and MT5_SERVER. Never write your password into the code.
+
+## Going from dry run to demo orders
+1. In `config.py` set `DRY_RUN = False`.
+2. In MT5 turn on the **Algo Trading** button.
+3. Leave `ALLOW_REAL_ACCOUNT = False`.
+
+Run on demo for at least several weeks before considering real money.
+
+## Strategy
+EMA 20/50 crossover, filtered by the EMA 200 trend and RSI. Stop loss is 1.5 x ATR,
+take profit is twice the stop. Position size is calculated from `RISK_PERCENT`.
+
+## Good to know
+- The PC and MT5 must stay on. A Windows VPS is the usual way to run 24/5.
+- Forex and gold are closed at weekends.
+- Stop loss and take profit are sent with every order, so they remain if the bot stops.
+- The daily loss limit blocks new trades; it does not close open ones. It resets at 00:00 UTC,
+  and deposits or withdrawals during the day distort it.
+- Gaps and slippage can make a loss larger than planned.
+- Logs are saved in `bot.log`.
+
+## Troubleshooting
+| Message | Fix |
+|---|---|
+| Could not connect | Check login, password, exact server name; set `TERMINAL_PATH` |
+| Symbol not found | Copy the exact name from MT5 Market Watch into `SYMBOLS` |
+| Account too small for the minimum lot | Use a larger demo balance or fewer volatile symbols such as no XAUUSD |
+| AutoTrading disabled | Turn on Algo Trading in MT5 |
+
+## Warning
+This is a starting template, not a proven profitable system. Leveraged trading can lose money quickly.
